@@ -756,6 +756,60 @@ function FtcUploadCard({ onUpload }) {
 // report. These two components MUST stay at module scope. Declared inside ClientApp they
 // got a new function identity on every parent render, so React unmounted and remounted
 // them and wiped everything the member had typed.
+// Why a request to the model failed, and whose problem it is.
+//
+// This exists because of a beta outage: the Anthropic account ran out of credit, and the
+// upload handler — which recognised only a 413 "too large" response — told every member
+// that their file was too big. People were sent away to shrink 200KB Social Security
+// cards that were never the problem. A service-side failure must never be reported as a
+// problem with the member's document.
+export function classifyError(raw) {
+  const m = String((raw && raw.message) || raw || "");
+  const has = re => re.test(m);
+
+  if (has(/credit balance is too low|insufficient[ _]credits?|billing|payment required|\b402\b/i)) {
+    return {
+      kind: "credit", serviceSide: true, ref: "SVC-CREDIT",
+      text: "This one is on us, not on your file. Our document service is temporarily unavailable, so nothing is wrong with what you sent and there is no need to make it smaller. Your upload is still here. CCE has been notified — please try again in a little while.",
+    };
+  }
+  if (has(/invalid x-api-key|authentication[ _]error|permission[ _]error|\b401\b|\b403\b/i)) {
+    return {
+      kind: "auth", serviceSide: true, ref: "SVC-AUTH",
+      text: "This one is on us, not on your file. Our document service is not responding, so there is nothing wrong with what you sent and nothing to change. Your upload is still here. CCE has been notified — please try again in a little while.",
+    };
+  }
+  if (has(/rate[ _]limit|overloaded|\b429\b|\b529\b/i)) {
+    return {
+      kind: "busy", serviceSide: true, ref: "SVC-BUSY",
+      text: "Our document service is busy right now. Nothing is wrong with your file — give it a minute and send it again.",
+    };
+  }
+  if (has(/\b413\b|request[ _]too[ _]large|payload too large/i)) {
+    return {
+      kind: "toolarge", serviceSide: false, ref: "FILE-SIZE",
+      text: "That file was too large to process. Try a smaller PDF, or a photo of the document instead of a scan — a phone photo is usually much smaller.",
+    };
+  }
+  if (has(/NETWORK[ _]ERROR|failed to fetch|network ?error|load failed/i)) {
+    return {
+      kind: "network", serviceSide: false, ref: "NET",
+      text: "Your connection dropped while that was sending. Check your internet and try again — nothing was lost.",
+    };
+  }
+  return {
+    kind: "unknown", serviceSide: false, ref: "APP",
+    text: "Something went wrong handling that. Please try again, and if it keeps happening send CCE a screenshot of this message.",
+  };
+}
+
+// One line a member can screenshot that tells CCE exactly what broke. In the beta nobody
+// could tell whether the outage was credits, the key or the files, so it was guessed at.
+export function errorRef(info, raw) {
+  const detail = String((raw && raw.message) || raw || "").replace(/\s+/g, " ").slice(0, 140);
+  return `Reference ${info.ref}${detail ? " — " + detail : ""}`;
+}
+
 // A dispute item reads "CREDITOR — TYPE — MM/DD/YYYY". Split it so one tap can prefill
 // an affidavit entry with what the member already identified, instead of retyping it.
 export function parseDisputeItem(raw) {
@@ -1637,8 +1691,14 @@ function ClientApp() {
       }
     } catch (e) {
       console.error("generatePackages error:", e.message);
-      setStatusTxt("Generation error"); setTab(0);
-      setMessages(prev => [...prev, { from: "agent", text: "Error building packages: " + e.message + "\n\nNothing you sent was lost — please do not re-upload. Screenshot this message for CCE." }]);
+      const info = classifyError(e);
+      setStatusTxt(info.serviceSide ? "Service unavailable — nothing was lost" : "Generation error");
+      setTab(0);
+      setMessages(prev => [...prev, {
+        from: "agent",
+        text: info.text + "\n\nNothing you sent was lost and your documents are still saved — please do not upload anything again.",
+        ref: errorRef(info, e),
+      }]);
     }
     setBusy(false);
   }
@@ -1687,11 +1747,13 @@ function ClientApp() {
       }
     } catch (e) {
       console.error("send error:", e.message);
-      if (e.message.includes("413")) {
+      const info = classifyError(e);
+      if (info.kind === "toolarge") {
         setHistory(prev => lightenAll(prev));
-        setMessages(prev => [...prev, { from: "agent", text: "The conversation got too large to send — usually a big attachment. I've cleared cached file data from our active chat (your documents are still saved in storage). Please send your last message again and we'll keep going." }]);
+        setMessages(prev => [...prev, { from: "agent", text: "The conversation got too large to send — usually a big attachment. I've cleared cached file data from our active chat; your documents are still saved. Please send your last message again and we'll keep going.", ref: errorRef(info, e) }]);
       } else {
-        setMessages(prev => [...prev, { from: "agent", text: "Error: " + e.message + "\n\nPlease screenshot this and send to support." }]);
+        if (info.serviceSide) setStatusTxt("Service unavailable — nothing was lost");
+        setMessages(prev => [...prev, { from: "agent", text: info.text, ref: errorRef(info, e) }]);
       }
     }
     setBusy(false);
@@ -1832,15 +1894,19 @@ function ClientApp() {
         setTimeout(() => maybeSurfacePending(), 600);
       }
     } catch (e) {
+      console.error("handleFiles error:", e.message);
+      const info = classifyError(e);
       setHistory(lightenAll(history));
-      const rolled = (uploadsRef.current || []).slice(0, -files.length);
-      uploadsRef.current = rolled;
-      setUploads(rolled);
-      if (e.message.includes("413")) {
-        setMessages(prev => [...prev, { from: "agent", text: "That file was too large to process, so I cleared it from our chat. It is still saved in your storage. Upload a smaller PDF or a photo of the report, or type the key details and we will continue." }]);
-      } else {
-        setMessages(prev => [...prev, { from: "agent", text: "I had trouble reading that file. I've cleared it so we can keep going — please try again with a smaller file, or type the information manually." }]);
+      // Only drop the upload when the file itself is the problem. When the service is
+      // down the member keeps their documents and simply waits — making them re-upload
+      // over an outage on our side is the wrong way round.
+      if (!info.serviceSide) {
+        const rolled = (uploadsRef.current || []).slice(0, -files.length);
+        uploadsRef.current = rolled;
+        setUploads(rolled);
       }
+      if (info.serviceSide) setStatusTxt("Service unavailable — your documents are safe");
+      setMessages(prev => [...prev, { from: "agent", text: info.text, ref: errorRef(info, e) }]);
     }
     setBusy(false);
     inputRef.current?.focus();
@@ -1905,7 +1971,10 @@ function ClientApp() {
         else pushAgentReply(clean);
       } else pushAgentReply(clean);
     } catch (e) {
-      setMessages(prev => [...prev, { from: "agent", text: "Error: " + e.message }]);
+      console.error("sendProgrammatic error:", e.message);
+      const info = classifyError(e);
+      if (info.serviceSide) setStatusTxt("Service unavailable — nothing was lost");
+      setMessages(prev => [...prev, { from: "agent", text: info.text, ref: errorRef(info, e) }]);
     }
     setBusy(false);
   }
@@ -2842,7 +2911,14 @@ function ClientApp() {
                   <div style={m.from === "agent"
                     ? { maxWidth: "80%", background: "#fff", border: "1px solid #f1f5f9", borderRadius: "4px 16px 16px 16px", padding: "12px 16px", fontSize: 14, lineHeight: 1.7, color: "#1e293b", whiteSpace: "pre-wrap", boxShadow: "0 1px 3px rgba(0,0,0,.05)" }
                     : { maxWidth: "78%", background: "#1e3a8a", borderRadius: "16px 16px 4px 16px", padding: "12px 16px", fontSize: 14, lineHeight: 1.65, color: "#fff", whiteSpace: "pre-wrap" }
-                  }>{m.text}</div>
+                  }>
+                    {m.text}
+                    {m.ref && (
+                      <div style={{ marginTop: 10, paddingTop: 8, borderTop: "1px solid #f1f5f9", fontSize: 10.5, color: "#94a3b8", fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
+                        {m.ref}
+                      </div>
+                    )}
+                  </div>
                 </div>
                 )
               ))}
