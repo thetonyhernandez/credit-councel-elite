@@ -156,7 +156,7 @@ My only and correct date of birth is: [DOB]
 I do not wish to have any telephone numbers on my report.
 Please remove all the other addresses off my report, as they are not deliverable to me by the U.S. post office, and they are not reportable as per the FCRA, since they are inaccurate.
 Sincerely, [Full Legal Name]
-Enc. Driver License, Passport, SSN Card, and Proof of Residence
+Enc. Driver License, SSN Card, and Proof of Residence
 
 BUREAU MAILING ADDRESSES (use these EXACTLY):
 Equifax: Equifax Information Services, LLC., P.O. Box 740256, Atlanta, GA 30374-0256
@@ -238,10 +238,26 @@ const BUREAUS = [
 ];
 
 // Exact bureau mailing addresses, used to build letters deterministically in code.
-const BUREAU_ADDR = {
+export const BUREAU_ADDR = {
   equifax:    "Equifax Information Services, LLC., P.O. Box 740256, Atlanta, GA 30374-0256",
   experian:   "Experian, P.O. Box 4500, Allen, TX 75013",
   transunion: "TransUnion Consumer Solutions, P.O. Box 2000, Chester, PA 19016-2000",
+};
+
+// Where a Section 605B block request is mailed. Equifax and Experian run identity theft
+// through a different PO box from ordinary disputes; TransUnion uses the same box with a
+// department line. Taken from CCE's own letter templates.
+export const BUREAU_FRAUD_ADDR = {
+  equifax: "Equifax Information Services LLC\nAttn: Fraud / Identity Theft Department\nP.O. Box 105069\nAtlanta, GA 30348-5069",
+  experian: "Experian\nAttn: Fraud / Identity Theft Department\nP.O. Box 9554\nAllen, TX 75013",
+  transunion: "TransUnion\nAttn: Fraud Victim Assistance Department\nP.O. Box 2000\nChester, PA 19016-2000",
+};
+
+// What each bureau calls its own reference number on a fraud letter.
+export const BUREAU_FILE_LABEL = {
+  equifax: "Equifax Confirmation Number",
+  experian: "Experian Report Number",
+  transunion: "TransUnion File Number",
 };
 
 // Mail-packet documents, in assembly order (after the letters).
@@ -415,6 +431,34 @@ export function matchesTheft(item, names) {
   });
 }
 
+// Turn a bureau's blocked items into the two lists the 605B letter prints, pulling the
+// account number and inquiry date from what the member typed on their own affidavit.
+export function blockedItemDetail(block, aff) {
+  const accounts = ((aff && aff.accounts) || []).filter(a => a && String(a.institution || "").trim());
+  const inquiries = ((aff && aff.inquiries) || []).filter(q => q && String(q.company || "").trim());
+  [["company18A", "company18ADate"], ["company18B", "company18BDate"], ["company18C", "company18CDate"]]
+    .forEach(([c, d]) => {
+      const name = aff && aff[c];
+      if (name && String(name).trim() && !inquiries.some(q => normKey(q.company) === normKey(name))) {
+        inquiries.push({ company: String(name).trim(), date: (aff && aff[d]) || "" });
+      }
+    });
+
+  const outInq = [], outAcct = [];
+  (block || []).forEach(raw => {
+    const p = parseDisputeItem(raw);
+    const q = inquiries.find(x => matchesTheft(raw, [x.company]));
+    const a = accounts.find(x => matchesTheft(raw, [x.institution]));
+    // An item is an inquiry when the member listed it as one, or when the report line
+    // says so; otherwise it is an account.
+    if (q && (p.isInquiry || !a)) outInq.push({ name: q.company, date: q.date || p.date });
+    else if (a && !p.isInquiry) outAcct.push({ name: a.institution, number: a.accountNumber || "" });
+    else if (p.isInquiry) outInq.push({ name: p.name, date: p.date });
+    else outAcct.push({ name: p.name, number: "" });
+  });
+  return { inquiries: outInq, accounts: outAcct };
+}
+
 // Split one bureau's disputed items into a 605B block list and a 611 accuracy list.
 // 605B only applies when the member completed the affidavit AND an identity theft report
 // is on file — those are two of the four things Section 605B(a) requires. Otherwise every
@@ -456,46 +500,96 @@ export function splitDisputeItems(pkg, aff, slots, bureauKey) {
 // With no affidavit the letter is byte-for-byte the old Section 611 letter.
 export function buildCoverLetterTextPure(pkg, aff, slots, bureauKey) {
   const today = new Date().toLocaleDateString("en-US");
-  const ssn = pkg && pkg.ssn4 ? pkg.ssn4 : "";
-  const addr = (BUREAU_ADDR[bureauKey] || "").replace(/,\s*(P\.?\s*O\.?\s*Box)/i, ",\n$1");
   const { block, accuracy } = splitDisputeItems(pkg, aff, slots, bureauKey);
   const theft = block.length > 0;
   const name = (pkg && pkg.clientName) || "";
   const cAddr = (pkg && pkg.clientAddress) || "";
-  const lines = [name, cAddr, ``, addr, ``, `Date: ${today}`, ``];
+  const bureau = (BUREAUS.find(b => b.key === bureauKey) || {}).label || "";
 
-  lines.push(theft
-    ? `RE: Request to Block Information Resulting from Identity Theft under FCRA Section 605B, and Request for Reinvestigation under Section 611; SSN ending ${ssn}`
-    : `RE: Request for Reinvestigation of Inaccurate Information; SSN ending ${ssn}`);
-  lines.push(``, `To Whom It May Concern,`, ``);
-
+  // ── Section 605B block request (CCE's fraud-department template) ──
   if (theft) {
-    lines.push(`I am a victim of identity theft. Under the Fair Credit Reporting Act Section 605B (15 U.S.C. 1681c-2), I request that you block the following information from my credit file within 4 business days. Enclosed are proof of my identity, a copy of my identity theft report, and my completed Identity Theft Victim's Complaint and Affidavit identifying this information.`);
-    lines.push(``, `Information to be blocked as a result of identity theft:`);
-    block.forEach((it, i) => lines.push(`${i + 1}. ${it}`));
-    lines.push(``);
-    lines.push(`As stated in my enclosed affidavit, the information listed above does not relate to any transaction by me. Please also notify each furnisher of this information that it may be the result of identity theft, that an identity theft report has been filed, that a block has been requested, and of the effective dates of the block, as required by Section 605B(b).`);
-    lines.push(``);
-    if (accuracy.length) {
-      lines.push(`Separately, I dispute the following items as inaccurate, incomplete, or not belonging to me. Under Section 611 (15 U.S.C. 1681i), please reinvestigate each item with the furnisher and correct or delete any that cannot be verified as accurate.`);
-      lines.push(``, `Items disputed for accuracy:`);
-      accuracy.forEach((it, i) => lines.push(`${i + 1}. ${it}`));
-      lines.push(``);
-      lines.push(`If an item above cannot be verified, please delete it and provide me with an updated copy of my credit report. Please complete this reinvestigation within 30 days as required by Section 611.`);
-      lines.push(``);
+    const a = aff || {};
+    const detail = blockedItemDetail(block, aff);
+    const phone = [a.dayArea, a.dayPhone].filter(Boolean).join(" ").trim()
+      || [a.eveArea, a.evePhone].filter(Boolean).join(" ").trim();
+    // These letters go to a fraud department that verifies identity before applying a
+    // block, and the member's SSN card is already in the packet. Use the full number the
+    // member entered on their affidavit; fall back to the last four if it is not there.
+    const ssnLine = String(a.ssn || "").trim() || (pkg && pkg.ssn4 ? "XXX-XX-" + pkg.ssn4 : "");
+    const L = [];
+
+    L.push(`Date: ${today}`, ``);
+    L.push(BUREAU_FRAUD_ADDR[bureauKey] || BUREAU_ADDR[bureauKey] || "", ``);
+    L.push(`RE: FCRA Section 605B Identity Theft Block Request`);
+    if (ssnLine) L.push(`SSN: ${ssnLine}`);
+    const dob = a.dob || (pkg && pkg.dob) || "";
+    if (dob) L.push(`Date of Birth: ${dob}`);
+    // The bureau's own reference number is optional on the template, and the app does not
+    // collect it, so the line is left out rather than printed with a blank.
+    L.push(``, `To Whom It May Concern:`, ``);
+
+    L.push(`Pursuant to Section 605B of the Fair Credit Reporting Act (15 U.S.C. § 1681c-2), I am formally requesting that ${bureau} block the reporting of the fraudulent items listed below within 4 business days of receiving this request.`);
+    L.push(``);
+    L.push(`I am a victim of identity theft. I did not authorize, apply for, open, or benefit from any of the items identified below, and none of this information relates to any transaction made or authorized by me:`);
+    L.push(``);
+
+    if (detail.inquiries.length) {
+      L.push(`Unauthorized Credit Inquiries:`);
+      detail.inquiries.forEach(q => L.push(`${q.name}${q.date ? ` — Inquiry Date: ${q.date}` : ""}`));
+      L.push(``);
     }
-    lines.push(`Enclosed: my identity theft report, my Identity Theft Victim's Complaint and Affidavit, government photo identification, Social Security card, proof of current address, and the relevant pages of my credit report.`);
-    lines.push(``);
-  } else {
-    lines.push(`I have reviewed my credit report and am disputing the following items, which I have identified as inaccurate, incomplete, or not belonging to me. Under the Fair Credit Reporting Act Section 611 (15 U.S.C. 1681i), I request that you reinvestigate each item with the furnisher and correct or delete any that cannot be verified as accurate.`);
-    lines.push(``, `Items disputed:`);
-    if (accuracy.length) accuracy.forEach((it, i) => lines.push(`${i + 1}. ${it}`));
-    else lines.push(`(see the enclosed credit report)`);
-    lines.push(``);
-    lines.push(`For each item above, please confirm its accuracy directly with the furnisher. If an item cannot be verified, please delete it and provide me with an updated copy of my credit report. Please complete this reinvestigation within 30 days as required by Section 611.`);
-    lines.push(``);
+    if (detail.accounts.length) {
+      L.push(`Fraudulent Accounts:`);
+      detail.accounts.forEach(x => L.push(`${x.name}${x.number ? ` — Account Number: ${x.number}` : ""}`));
+      L.push(``);
+    }
+
+    L.push(`In accordance with 15 U.S.C. § 1681c-2(a), I have enclosed all required statutory documentation:`);
+    L.push(``);
+    L.push(`1. Official Identity Theft Report: A copy of my signed FTC Identity Theft Report${a.ftcNumber ? ` (#${a.ftcNumber})` : ""} filed through IdentityTheft.gov under penalty of perjury and federal criminal penalties, specifically identifying the fraudulent items above.`);
+    L.push(``);
+    L.push(`2. Proof of Identity & Current Mailing Address (2 Qualifying Documents):`);
+    L.push(`Copy of my unexpired government-issued photo ID displaying my current address at ${cAddr} (plus a copy of my Social Security card).`);
+    L.push(`Copy of a current bank statement or utility bill confirming my current address at ${cAddr}.`);
+    L.push(``);
+    L.push(`3. Credit Report Identification: A copy of the relevant page(s) of my credit report with the fraudulent items clearly indicated.`);
+    L.push(``);
+
+    if (pkg && pkg.personalInfoNeeded) {
+      L.push(`Current Address Update: Please ensure my current mailing address is updated to ${cAddr} and remove any outdated or unauthorized addresses and telephone numbers associated with my file.`);
+      L.push(``);
+    }
+
+    // Items the member did NOT swear to on the affidavit cannot ride on a 605B block.
+    // They keep their own Section 611 request, clearly separated.
+    if (accuracy.length) {
+      L.push(`Separately, and not as part of the block request above, I dispute the following items as inaccurate, incomplete, or not belonging to me. Under Section 611 (15 U.S.C. § 1681i), please reinvestigate each with the furnisher and correct or delete any that cannot be verified as accurate, within 30 days.`);
+      L.push(``);
+      accuracy.forEach((it, i) => L.push(`${i + 1}. ${it}`));
+      L.push(``);
+    }
+
+    L.push(`Please send me written confirmation once the FCRA § 605B block has been applied, along with an updated copy of my ${bureau} credit disclosure.`);
+    L.push(``, `Sincerely,`, ``, ``);
+    L.push(name);
+    if (phone) L.push(phone);
+    if (a.email) L.push(a.email);
+    return L.filter(x => x !== undefined).join("\n");
   }
 
+  // ── Section 611 reinvestigation (no affidavit: unchanged) ──
+  const ssn = pkg && pkg.ssn4 ? pkg.ssn4 : "";
+  const addr = (BUREAU_ADDR[bureauKey] || "").replace(/,\s*(P\.?\s*O\.?\s*Box)/i, ",\n$1");
+  const lines = [name, cAddr, ``, addr, ``, `Date: ${today}`, ``];
+  lines.push(`RE: Request for Reinvestigation of Inaccurate Information; SSN ending ${ssn}`);
+  lines.push(``, `To Whom It May Concern,`, ``);
+  lines.push(`I have reviewed my credit report and am disputing the following items, which I have identified as inaccurate, incomplete, or not belonging to me. Under the Fair Credit Reporting Act Section 611 (15 U.S.C. 1681i), I request that you reinvestigate each item with the furnisher and correct or delete any that cannot be verified as accurate.`);
+  lines.push(``, `Items disputed:`);
+  if (accuracy.length) accuracy.forEach((it, i) => lines.push(`${i + 1}. ${it}`));
+  else lines.push(`(see the enclosed credit report)`);
+  lines.push(``);
+  lines.push(`For each item above, please confirm its accuracy directly with the furnisher. If an item cannot be verified, please delete it and provide me with an updated copy of my credit report. Please complete this reinvestigation within 30 days as required by Section 611.`);
+  lines.push(``);
   lines.push(`My contact information is as follows:`);
   lines.push(name);
   lines.push(cAddr);
@@ -527,7 +621,7 @@ export function buildPersonalInfoTextPure(pkg, bureauKey) {
     `Sincerely,`,
     `${(pkg && pkg.clientName) || ""}`,
     ``,
-    `Enc. Driver License, Passport, SSN Card, and Proof of Residence`,
+    `Enc. Driver License, SSN Card, and Proof of Residence`,
   ].join("\n");
 }
 
