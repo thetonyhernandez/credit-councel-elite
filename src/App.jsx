@@ -210,11 +210,13 @@ You are STATELESS between turns. The running state object is your only memory.
 
 2. At the very END of EVERY reply (after your message, and after any PACKAGE_READY block), output your updated memory EXACTLY like this with nothing after it:
 ###STATE###
-{"clientName":null,"clientAddress":null,"dob":null,"ssn4":null,"disputeItems":{"equifax":[],"experian":[],"transunion":[]},"documentsReceived":[],"personalInfoIncorrect":null,"nextNeeded":"<the single next thing you are asking for>","collected":["<short labels of everything confirmed so far>"]}
+{"clientName":null,"clientAddress":null,"dob":null,"ssn4":null,"reportFindings":{"negativeAccounts":["<CREDITOR — TYPE — opened date — balance — status — bureaus reporting it>"],"inquiries":["<COMPANY — date of inquiry — bureau>"],"personalInfoIssues":["<the wrong name, address or employer exactly as it appears>"]},"disputeItems":{"equifax":[],"experian":[],"transunion":[]},"documentsReceived":[],"personalInfoIncorrect":null,"nextNeeded":"<the single next thing you are asking for>","collected":["<short labels of everything confirmed so far>"]}
 ###END###
 Carry EVERY known value forward; never blank a field that was filled. The member never sees this block.
 
-3. When a document is uploaded you see it ONCE, and only on that turn. The moment you reply, the file is removed from the conversation and replaced by a placeholder — it CANNOT be recovered, by you or by the member. So on the turn a document arrives you must write everything you read from it into the ###STATE### block: name, address, date of birth, SSN last 4, every negative account, every hard inquiry with its date and bureau, and every personal-information problem. Anything you do not write into state that turn is lost for the rest of the session. This holds even when the member's message says more documents are coming and asks you not to surface anything yet — a short visible reply is fine, but the state block must still be complete. If you ever find that a document is recorded as received but you cannot recall what was on it, say so plainly and ask the member to upload that one file again on its own; never guess at its contents and never ask them to type the report out.
+reportFindings is the credit report itself, in your memory. The moment you read the report you write EVERY negative account and EVERY hard inquiry into it — not a sample, not the ones you think matter, all of them. This is the one field you cannot rebuild later, because the file is gone after that turn. disputeItems is a different thing: that is only what the member has CHOSEN to dispute, and it stays empty until they tell you. Never put an item in disputeItems that the member did not pick, and never treat a full reportFindings as though the member has chosen anything.
+
+3. When a document is uploaded you see it ONCE, and only on that turn. The moment you reply, the file is removed from the conversation and replaced by a placeholder — it CANNOT be recovered, by you or by the member. So on the turn a document arrives you must write everything you read from it into the ###STATE### block: name, address, date of birth, SSN last 4, every negative account, every hard inquiry with its date and bureau, and every personal-information problem. Anything you do not write into state that turn is lost for the rest of the session. This holds even when the member's message says more documents are coming and asks you not to surface anything yet — a short visible reply is fine, but the state block must still be complete. For the credit report that means filling reportFindings. If reportFindings already holds accounts or inquiries, you HAVE read the report: present those items and never ask for the report again, however little of the conversation you can still see. Only when the report is marked received AND reportFindings is empty may you say you cannot see its contents — then ask the member to upload that one file on its own. Never guess at a report's contents and never ask a member to type their report out.
 
 4. Always move FORWARD. Each turn asks for the ONE next missing item (nextNeeded) or, when everything is present, generates the package. Never loop back.
 
@@ -859,6 +861,45 @@ function FtcUploadCard({ onUpload }) {
 // that their file was too big. People were sent away to shrink 200KB Social Security
 // cards that were never the problem. A service-side failure must never be reported as a
 // problem with the member's document.
+// A value counts as empty if it is missing, blank, or still the angle-bracket
+// placeholder from the state template. The model re-emits that template on every reply,
+// so without this an empty later turn would wipe what an earlier turn actually read.
+export function isEmptyDeep(v) {
+  if (v == null) return true;
+  if (Array.isArray(v)) return v.every(isEmptyDeep);
+  if (typeof v === "object") return Object.values(v).every(isEmptyDeep);
+  if (typeof v === "string") { const t = v.trim(); return t === "" || /^<[\s\S]*>$/.test(t); }
+  return false;
+}
+
+export const FINDING_KEYS = ["negativeAccounts", "inquiries", "personalInfoIssues"];
+
+// Union of what the credit report gave us across every turn, de-duplicated, placeholders
+// dropped. This only ever grows. It is what stops the agent reading the report once and
+// then telling the member it cannot see the contents and to upload it again.
+export function mergeFindings(prev, next) {
+  const out = {};
+  for (const k of FINDING_KEYS) {
+    const a = Array.isArray(prev && prev[k]) ? prev[k] : [];
+    const b = Array.isArray(next && next[k]) ? next[k] : [];
+    const seen = new Set(); const list = [];
+    for (const raw of [...a, ...b]) {
+      if (typeof raw !== "string") continue;
+      const v = raw.trim();
+      if (!v || /^<[\s\S]*>$/.test(v)) continue;
+      const key = v.toLowerCase().replace(/\s+/g, " ");
+      if (seen.has(key)) continue;
+      seen.add(key); list.push(v);
+    }
+    out[k] = list;
+  }
+  return out;
+}
+
+export function findingsCount(f) {
+  return FINDING_KEYS.reduce((n, k) => n + ((f && Array.isArray(f[k])) ? f[k].length : 0), 0);
+}
+
 export function classifyError(raw) {
   const m = String((raw && raw.message) || raw || "");
   const has = re => re.test(m);
@@ -1553,7 +1594,33 @@ function ClientApp() {
   // Merge new state into memory — never wipe a field that was already filled.
   function applyState(state) {
     if (!state) return;
-    const merged = { ...(profileRef.current || {}), ...state };
+    const prev = profileRef.current || {};
+    const merged = { ...prev, ...state };
+
+    // The model re-emits the whole state template every reply. An empty field in a later
+    // turn is almost always the blank template, not a correction, so a later turn is never
+    // allowed to erase what an earlier turn established.
+    merged.reportFindings = mergeFindings(prev.reportFindings, state.reportFindings);
+    if (isEmptyDeep(state.disputeItems) && !isEmptyDeep(prev.disputeItems)) merged.disputeItems = prev.disputeItems;
+    for (const k of ["clientName", "clientAddress", "dob", "ssn4", "personalInfoIncorrect"]) {
+      if (isEmptyDeep(state[k]) && !isEmptyDeep(prev[k])) merged[k] = prev[k];
+    }
+    for (const k of ["documentsReceived", "collected"]) {
+      const a = Array.isArray(prev[k]) ? prev[k] : [];
+      const b = Array.isArray(state[k]) ? state[k] : [];
+      if (a.length || b.length) {
+        const seen = new Set(); const list = [];
+        for (const raw of [...a, ...b]) {
+          const v = String(raw == null ? "" : raw).trim();
+          if (!v || /^<[\s\S]*>$/.test(v)) continue;
+          const key = v.toLowerCase().replace(/\s+/g, " ");
+          if (seen.has(key)) continue;
+          seen.add(key); list.push(v);
+        }
+        merged[k] = list;
+      }
+    }
+
     profileRef.current = merged;
     setProfile(merged);
   }
@@ -1590,6 +1657,15 @@ function ClientApp() {
         (Object.keys(deferredRef.current || {}).length
           ? REQUIRED_DOCS.filter(d => (deferredRef.current || {})[d.key]).map(d => d.label).join(", ")
           : "nothing"),
+      "CREDIT REPORT CONTENTS: " + (() => {
+        const f = (prof || {}).reportFindings;
+        const n = findingsCount(f);
+        if (n) return `READ — ${(f.negativeAccounts || []).length} negative account(s), ${(f.inquiries || []).length} inquiry(ies), ${(f.personalInfoIssues || []).length} personal-info issue(s) are in CONFIRMED MEMBER STATE. Work from those. Do NOT ask for the report again.`;
+        const reportIn = hasDoc(s, REQUIRED_DOCS[0]) || seen.has("creditReport");
+        return reportIn
+          ? "NOT CAPTURED — the file is on file but its contents were never extracted. Tell the member plainly that the fault is ours, and ask them to upload the credit report on its own. Do not guess at items and do not ask them to type it out."
+          : "no credit report on file yet";
+      })(),
       "IDENTITY THEFT PATH: " + (theft ? "ACTIVE" : "not indicated by the member"),
       "AFFIDAVIT: " + (affDone ? "COMPLETE" : theft ? "PENDING" : "not required"),
       "THE ONE THING TO ASK FOR THIS TURN: " + next,
