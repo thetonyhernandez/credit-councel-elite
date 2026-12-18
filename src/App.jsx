@@ -214,7 +214,7 @@ You are STATELESS between turns. The running state object is your only memory.
 ###END###
 Carry EVERY known value forward; never blank a field that was filled. The member never sees this block.
 
-3. When a document is uploaded you see it ONCE. Extract everything immediately into state. On later turns the raw file is replaced by a placeholder — rely on CONFIRMED MEMBER STATE; never ask the member to re-upload or re-state.
+3. When a document is uploaded you see it ONCE, and only on that turn. The moment you reply, the file is removed from the conversation and replaced by a placeholder — it CANNOT be recovered, by you or by the member. So on the turn a document arrives you must write everything you read from it into the ###STATE### block: name, address, date of birth, SSN last 4, every negative account, every hard inquiry with its date and bureau, and every personal-information problem. Anything you do not write into state that turn is lost for the rest of the session. This holds even when the member's message says more documents are coming and asks you not to surface anything yet — a short visible reply is fine, but the state block must still be complete. If you ever find that a document is recorded as received but you cannot recall what was on it, say so plainly and ask the member to upload that one file again on its own; never guess at its contents and never ask them to type the report out.
 
 4. Always move FORWARD. Each turn asks for the ONE next missing item (nextNeeded) or, when everything is present, generates the package. Never loop back.
 
@@ -811,6 +811,7 @@ function PrepChecklist({ theftAnswer, onAnswer }) {
                 <div style={{ fontSize: 12, color: "#64748b", lineHeight: 1.6, marginBottom: 8 }}>
                   File it yourself at IdentityTheft.gov and download the PDF. Keep the report number — you will need it for the affidavit. Do this before you come back, so you are not stopped halfway. You will also complete the FTC affidavit here in your own words, then print, sign and notarize it.
                 </div>
+                <a href="https://www.identitytheft.gov" target="_blank" rel="noopener noreferrer" style={{ display: "inline-block", fontSize: 13, fontWeight: 700, color: "#fff", background: "#b45309", borderRadius: 8, padding: "9px 16px", textDecoration: "none", marginBottom: 12 }}>Open IdentityTheft.gov →</a>
                 <div style={{ fontSize: 11.5, fontWeight: 700, color: "#92400e", marginBottom: 6 }}>Walkthrough videos</div>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                   <a href="https://www.loom.com/share/b99a8aaa0dbd4aaf80ead67441e69dab" target="_blank" rel="noopener noreferrer" style={{ fontSize: 12, fontWeight: 600, color: "#92400e", background: "#fff", border: "1.5px solid #fde68a", borderRadius: 8, padding: "7px 12px", textDecoration: "none" }}>Part 1 — accounts</a>
@@ -840,6 +841,7 @@ function FtcUploadCard({ onUpload }) {
     <div style={{ maxWidth: "85%", background: "#fff", border: "1px solid #dbeafe", borderRadius: "4px 16px 16px 16px", padding: 16, boxShadow: "0 1px 3px rgba(0,0,0,.05)" }}>
       <div style={{ fontSize: 13, fontWeight: 700, color: "#1e293b", marginBottom: 4 }}>Upload your FTC report</div>
       <div style={{ fontSize: 12.5, color: "#64748b", lineHeight: 1.6, marginBottom: 12 }}>File your report at IdentityTheft.gov, download the PDF it gives you, then add it here. It will be attached to your packet.</div>
+      <a href="https://www.identitytheft.gov" target="_blank" rel="noopener noreferrer" style={{ display: "inline-block", fontSize: 13, fontWeight: 700, color: "#fff", background: "#b45309", borderRadius: 10, padding: "10px 16px", textDecoration: "none", marginRight: 8, marginBottom: 8 }}>Open IdentityTheft.gov →</a>
       <button onClick={() => ref.current?.click()} style={{ padding: "10px 16px", background: "#1e3a8a", color: "#fff", border: "none", borderRadius: 10, fontSize: 13, fontWeight: 600, cursor: "pointer", fontFamily: "inherit" }}>Choose FTC report file</button>
       <input ref={ref} type="file" accept="image/*,application/pdf" style={{ display: "none" }} onChange={e => { if (e.target.files[0]) onUpload(e.target.files[0]); e.target.value = ""; }} />
     </div>
@@ -1927,9 +1929,20 @@ function ClientApp() {
     });
 
     // Build readable blocks; any single file too large to read is noted as text.
+    //
+    // ORDER MATTERS. When the upload is bigger than one request allows it is sent in
+    // batches, and each batch's files are stripped from the conversation as soon as it
+    // returns. Only the FINAL batch is asked to report what it found, so a credit report
+    // landing in an earlier batch was read and then thrown away — the agent would say the
+    // report was received but that it could not see what was on it. The credit report
+    // carries by far the most to extract, so it goes last.
     const readable = [];
     const tooBig = [];
-    for (const fd of fileData) {
+    const ordered = fileData.slice().sort((a, b) => {
+      const rank = f => (inferSlot(f.name) === "creditReport" ? 1 : 0);
+      return rank(a) - rank(b);
+    });
+    for (const fd of ordered) {
       if (fd.size > 3 * 1024 * 1024) tooBig.push(fd.name);
       else if (fd.type === "application/pdf") readable.push({ type: "document", source: { type: "base64", media_type: "application/pdf", data: fd.data.split(",")[1] } });
       else if (fd.type.startsWith("image/")) readable.push({ type: "image", source: { type: "base64", media_type: fd.type, data: fd.data.split(",")[1] } });
@@ -1956,7 +1969,7 @@ function ClientApp() {
         const isLast = ci === chunks.length - 1;
         const instr = isLast
           ? `I uploaded: ${names}.${tooBig.length ? ` (Too large to read automatically: ${tooBig.join(", ")} — I will type those details.)` : ""} Please read carefully, extract everything from all of my documents into your memory, tell me what you found, and ask which items I want to dispute or for anything still needed.`
-          : `Here are some of my documents (batch ${ci + 1} of ${chunks.length}). Read them and extract everything into your memory now. More are coming in my next message — just confirm you have read these and do not ask for anything yet.`;
+          : `Here are some of my documents (batch ${ci + 1} of ${chunks.length}). THIS IS THE ONLY TIME YOU WILL SEE THESE FILES — they are removed from our conversation as soon as you reply, and nothing you leave out can be recovered. Read them now and write EVERYTHING you find into the ###STATE### block at the end of your reply: my full legal name, address, date of birth, SSN last 4, and every negative account, every hard inquiry with its date and bureau, and every personal-information problem. Put the findings in the state block, not just in your reply. More documents are coming in my next message, so keep your visible reply to one short line and do not ask me for anything yet.`;
         let userMsg = { role: "user", content: [...chunks[ci], { type: "text", text: instr }] };
         let sendHist = [...runningHist, userMsg];
         if (bodySize(sendHist) > SAFE_BODY_LIMIT) {
